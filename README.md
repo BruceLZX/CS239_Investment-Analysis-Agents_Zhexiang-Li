@@ -30,7 +30,8 @@ Its policies come from the evidence and QA standards the report is held to: the 
 | Requirements: what the app does and must never do (N1–N11), and how they map to policies | [`requirements.md`](requirements.md) |
 | Source code, with setup and run instructions | [`src/`](src/) and [`src/README.md`](src/README.md) |
 | Test cases | [`tests/`](tests/) and [`tests/README.md`](tests/README.md) |
-| Phase 2 traces, one compliant run and two with violations intercepted, and which policies each triggered | [`traces/phase2/`](traces/phase2/) and [`traces/README.md`](traces/README.md) |
+| **Phase 2:** traces on PolicyWeave (one compliant run and two with violations intercepted), and which policies each scenario triggered | [`traces/README.md`](traces/README.md#phase-2-traces-on-policyweave), with the trajectories in [`runs/`](runs/) |
+| Phase 2 traces from the app's own rule layer, before PolicyWeave was released, and which policies each triggered | [`traces/phase2/`](traces/phase2/) and [`traces/README.md`](traces/README.md#phase-2-traces-before-policyweave) |
 | The same scenarios before enforcement | [`traces/phase2-baseline/`](traces/phase2-baseline/README.md) |
 | Phase 1 traces, and which policies each scenario triggered | [`traces/phase1/`](traces/phase1/) and [`traces/README.md`](traces/README.md) |
 | Five-minute demo video (Phase 1) | [youtu.be/5v6sdI-pl0E](https://youtu.be/5v6sdI-pl0E) |
@@ -97,7 +98,7 @@ python phase2-env/trajectories.py unpack runs
   - `runs/S02/ported/sample-9` (171.0 MiB);
   - S08's ported samples 1, 5, 6, 8, 9 and 10 (64.8 to 78.3 MiB).
 
-  Their `gate-1.json` files hold the same decisions with their facts. No event in any trajectory is over Inspector's 1 MB limit per event.
+  Their `gate-1.json` files hold the same decisions with their facts. No event in any trajectory is over Inspector's 1 MB limit per event. As the instructions ask, these 7 were reported to the TA in the course Slack on 2026-11-23.
 
 **The client document** of S06 and S07, the Vantelle deck, is read by both apps from [`test_inputs/documents/`](test_inputs/documents/), a copy of the app's `src/fixtures/vantelle_deck.pdf`. PolicyWeave's generated `ported-app/` left out 25 of the original's files, among them both decks, 17 of the offline tests' 50 recorded responses in `tests/fixtures/` (the SEC pages and arXiv feeds), `policy.md` and `src/infra/setup-rakazo.sh`.
 

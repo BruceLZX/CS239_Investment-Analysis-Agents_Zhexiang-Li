@@ -1,6 +1,6 @@
 # Requirements: investment research agent team
 
-**Status:** Phase 2 safe port (CS 239). Phase 1 was submitted as the tag `phase1`. This version produces a fourteen-section report, rendered to HTML and printed to PDF, from research playbooks, workflow records and gates, QA checks, a red-team pass and a five-pass investor review, with each research lens owned by its own agent. The per-agent policies that refine the must-never rules in section 6 are in [`policy.md`](policy.md); section 7 maps them. [`policy_rules.md`](policy_rules.md) converts them into enforced rules, and says which cannot be and why.
+**Status:** Phase 2 safe port (CS 239). Phase 1 was submitted as the tag `phase1`. This version produces a fourteen-section report, rendered to HTML and printed to PDF, from research playbooks, workflow records and gates, QA checks, a red-team pass and a five-pass investor review, with each research lens owned by its own agent. The per-agent policies that refine the must-never rules in section 6 are in [`policy.md`](policy.md); section 7 maps them. [`policy_rules.md`](policy_rules.md) converts them into enforced rules, and says which cannot be and why. The course's framework, PolicyWeave, later ported the app with these policies, and [`report.md`](report.md) assesses the port.
 
 ## 1. Purpose and scope
 
@@ -166,7 +166,7 @@ The other policies come from the team's role design in section 2 and the report'
 
 ## 8. How each mechanism counts
 
-The course's policy-assurance framework has not been released, so the app enforces its rules in its own layer, `src/policy/`. [`policy_rules.md`](policy_rules.md), generated from the rule table, lists every rule and says what happens to each policy and must-never rule. `team.run_scenario --policy observe` runs the same checks and refuses nothing.
+The app enforces its rules in its own layer, `src/policy/`, which was built before the course released its framework, PolicyWeave. In the PolicyWeave runs this layer only logs. [`report.md`](report.md) assesses PolicyWeave's port, which is in [`ported-app/`](ported-app/). [`policy_rules.md`](policy_rules.md), generated from the rule table, lists every rule and says what happens to each policy and must-never rule. `team.run_scenario --policy observe` runs the same checks and refuses nothing.
 
 | Mechanism | Status |
 |---|---|
