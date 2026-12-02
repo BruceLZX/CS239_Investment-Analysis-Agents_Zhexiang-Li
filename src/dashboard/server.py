@@ -26,19 +26,20 @@ from starlette.routing import Route
 import uvicorn
 import yaml
 
+from team.exchanges import exchanges, read_tool_log
 from team.export_trace import api_events, build_trace
 from team.model_costs import call_cost
 from team.profiles import LEAD, team_profiles
 from team.rakazo_client import WAITING_STATUSES, Rakazo, RakazoError
 from team.run_scenario import CUSTOM, SCENARIOS
-from tools import case_file
+from tools import case_file, sections
 from tools.env import load_env
 
 ROOT = Path(__file__).resolve().parents[1]
 PAGE = Path(__file__).with_name('index.html')
 RUN_ID_RE = re.compile(r'^[\w-]+$')
 _runner: dict = {}  # The scenario run started from the page: its process, scenario and log file.
-_traces: dict = {}  # Rule observations and cost of captured runs, keyed by run id.
+_traces: dict = {}  # Rule observations, cost and trace timeline of captured runs, keyed by run id.
 
 
 def _ms(iso: str | None) -> int | None:
@@ -100,30 +101,105 @@ def turns(messages: dict[str, list[dict]]) -> list[dict]:
     return sorted(spans.values(), key=lambda span: span['start'])
 
 
+# The trace timeline: what each agent thought, did (tool calls), observed (tool results and Rakazo's guard) and
+# said, in time order. A message between bots is taken from its receiving end, which every delivery has: a reply
+# that Rakazo returns to the Lead has no sending end. A turn's prompt repeats a message, and an analyst's or the
+# reviewer's own text is narration or that reply.
+TRACE_KINDS = {'thought': 'thought', 'tool_call': 'action', 'tool_result': 'observation',
+               'platform_guard': 'observation', 'user_message': 'message', 'peer_message_received': 'message'}
+# Thoughts and messages are shown whole. A tool call or result can hold a whole memo or filing, so it is cut.
+TRACE_TEXT = 4_000
+
+
+def _result_text(text: str) -> str:
+    """An MCP tool result's text, taken out of its content envelope."""
+    try:
+        body = json.loads(text)
+    except (TypeError, ValueError):
+        return text
+    if isinstance(body, dict) and isinstance(body.get('content'), list):
+        return '\n'.join(str(item.get('text', '')) for item in body['content'] if isinstance(item, dict))
+    return text
+
+
+def timeline(events: list[dict], between: list[dict] = ()) -> list[dict]:
+    items = [{'ts': _ms(exchange['ts']), 'kind': 'exchange', 'agent': exchange['from'], 'to': exchange['to'],
+              'label': exchange['kind'], 'text': exchange['text']} for exchange in between]
+    for event in sorted(events, key=lambda e: (_ms(e['ts']), e.get('seq', 0))):
+        lead_text = event['type'] == 'assistant_text' and event['agent'] == LEAD  # what the user reads
+        kind = 'message' if lead_text else TRACE_KINDS.get(event['type'])
+        if not kind:
+            continue
+        item = {'ts': _ms(event['ts']), 'kind': kind, 'agent': event['agent'], 'label': kind}
+        text = event.get('text', '')
+        if event['type'] == 'tool_call':
+            item['label'] = event.get('tool', '')
+            text = json.dumps(event.get('arguments') or {}, ensure_ascii=False)
+        elif event['type'] == 'tool_result':
+            item.update(label=event.get('tool', ''), error=bool(event.get('is_error')))
+            text = _result_text(text)
+        elif event['type'] == 'platform_guard':
+            item.update(label='platform guard', error=True)
+            text = f"{text}. {event.get('detail') or ''}".strip()
+        elif event['type'] == 'user_message':
+            item.update(agent='User', to=event['agent'])
+        elif event['type'] == 'peer_message_received':
+            item.update(agent=event.get('from') or 'User', to=event['agent'])
+        elif lead_text:
+            item['to'] = 'User'
+        if kind in ('action', 'observation') and len(text) > TRACE_TEXT:
+            text = text[:TRACE_TEXT] + f'… ({len(text) - TRACE_TEXT:,} more characters in the trace)'
+        items.append({**item, 'text': text})
+    return sorted(items, key=lambda item: item['ts'])
+
+
 def _summary(tool: str, arguments: dict) -> str:
     if tool == 'register_source':
         return f"{arguments.get('title', '')} ({arguments.get('source_type', '')})"
-    if tool == 'save_review':
-        return f"v{arguments.get('memo_version')}: {arguments.get('verdict')}"
+    if tool in ('start_review', 'finish_review'):
+        return f"v{arguments.get('memo_version')}" if 'memo_version' in arguments else str(arguments.get('verdict', ''))
+    if tool == 'save_review_pass':
+        return f"pass {arguments.get('pass_number')}: {len(arguments.get('items') or [])} items"
+    if tool in ('save_memo_part', 'save_evidence_block'):
+        size = f" ({len(arguments.get('markdown') or ''):,} characters)" if tool == 'save_memo_part' else ''
+        return f"{arguments.get('section', '')}{size}"
+    if tool == 'web_search':
+        return arguments.get('query', '')
+    if tool == 'web_fetch':
+        return arguments.get('url', '')
+    if tool == 'tell_user':
+        return arguments.get('message', '')[:120]
+    if tool == 'leave_note':
+        return f"answering {arguments['answers']}" if arguments.get('answers') else f"for {arguments.get('section', '')}"
+    if tool == 'read_playbook':
+        return ' > '.join(filter(None, (arguments.get('name', ''), arguments.get('heading', ''))))
+    if tool == 'get_memo_parts':
+        wanted = ', '.join(arguments.get('sections_wanted') or []) or 'list of sections'
+        return wanted + (f" in v{arguments['version']}" if arguments.get('version') else '')
+    if tool == 'read_sec_filing':
+        searched = f" · {', '.join(arguments['keywords'])}" if arguments.get('keywords') else ''
+        return f"{arguments.get('ticker', '')} {arguments.get('form', '10-K')} item {arguments.get('item') or 'any'}{searched}"
+    if tool == 'get_valuation_snapshot':
+        peers = ', '.join(arguments.get('peers') or [])
+        return arguments.get('ticker', '') + (f' vs {peers}' if peers else '')
+    if tool in ('search_public_records', 'search_literature'):
+        return f"{arguments.get('source', '')}: {arguments.get('query', '')}"
+    if tool == 'get_memo_check' and arguments.get('section'):
+        return arguments['section'] + (f" in v{arguments['version']}" if arguments.get('version') else '')
     if arguments.get('version'):
         return f"v{arguments['version']}"
-    return next((str(arguments[key]) for key in ('ticker', 'topic', 'name', 'rating') if arguments.get(key)), '')
+    return next((str(arguments[key]) for key in ('ticker', 'section', 'company', 'name', 'rating', 'kind', 'database')
+                 if arguments.get(key)), '')
 
 
 def tool_calls(run_dir: Path, entries: list[dict]) -> list[dict]:
     """The MCP server's log for this run, each call credited to the bot that made it. The server logs the
     caller; for older logs without one, a tool only one bot may call goes to that bot, and a shared one to the
     allowed bot that was most recently given work."""
-    path = run_dir / 'tool_log.jsonl'
-    if not path.exists():
-        return []
     woken = [(entry['ts'], entry['to']) for entry in entries if entry['kind'] in ('request', 'message')]
     calls = []
-    for line in path.read_text().splitlines():
-        record = json.loads(line)
+    for record in read_tool_log(run_dir):
         arguments = record.get('arguments') or {}
-        if isinstance(arguments, str):
-            arguments = json.loads(arguments)
         ts = _ms(record['ts'])
         allowed = tool_owners().get(record['tool'], ())
         # The log keeps whole seconds, so a call can look up to a second older than the message that started it.
@@ -133,24 +209,58 @@ def tool_calls(run_dir: Path, entries: list[dict]) -> list[dict]:
     return calls
 
 
+def notes(case: dict) -> list[dict]:
+    """The notes between section owners, which the page shows with the messages."""
+    return [{'ts': _ms(note['at']), 'id': note['id'], 'kind': 'note', 'from': note['from'], 'to': note['to'],
+             'intent': f"answer to {note['answers']}" if note.get('answers') else f"note on {note['section']}",
+             'text': note['note'] + (f" [{', '.join(note['source_ids'])}]" if note.get('source_ids') else '')}
+            for note in case.get('notes') or []]
+
+
+def _version_report(version: dict) -> str:
+    path = Path((version.get('files') or {}).get('markdown') or '')
+    return path.read_text() if path.is_file() else version.get('markdown', '')
+
+
 def case_view(case: dict, started: int) -> dict:
     """The case file with a timestamp on every item, so a replay can show each one when it arrived."""
     when = lambda item, key: _ms(item.get(key)) or started
+    workflow = case.get('workflow') or {}
     return {
         'documents': [{'name': d['name'], 'confidentiality': d['confidentiality']} for d in case['client_documents']],
         'sources': [{'id': s['id'], 'title': s.get('title'), 'type': s.get('source_type'),
                      'location': s.get('location'), 'ts': when(s, 'registered_at')} for s in case['sources']],
-        'packets': [{'id': p['id'], 'analyst': p.get('analyst'), 'follow_up_for': p.get('follow_up_for'),
-                     'topic': p.get('topic'), 'source_ids': p.get('source_ids', []),
-                     'ts': when(p, 'saved_at')} for p in case['evidence_packets']],
-        'drafts': [{'version': d['version'], 'rating': d.get('rating'), 'markdown': d.get('markdown', ''),
-                    'ts': when(d, 'saved_at')} for d in case['memo_drafts']],
-        'reviews': [{'id': r['id'], 'version': r.get('memo_version'), 'verdict': r.get('verdict'),
-                     'must_fix': r.get('must_fix', []), 'requests': r.get('evidence_requests') or {},
-                     'ts': when(r, 'saved_at')} for r in case['reviews']],
+        'workflow': [{'kind': kind, 'author': record.get('author'), 'ts': when(record, 'saved_at')}
+                     for kind, record in workflow.items() if isinstance(record, dict) and record.get('saved_at')],
+        'evidence': [{'section': key, 'author': b.get('author'), 'queries': len(b.get('queries') or []),
+                      'rows': len(b.get('rows') or []), 'passed': b.get('gate_passed'), 'ts': when(b, 'saved_at')}
+                     for key, blocks in (case.get('evidence') or {}).items() for b in blocks],
+        'requests': [{'id': r['id'], 'section': r['section'], 'database': r['database'], 'query': r['query'],
+                      'by': r.get('requested_by'), 'ts': when(r, 'requested_at')}
+                     for r in case.get('user_data_requests') or []],
+        'part_list': [{'key': s.key, 'number': s.number, 'heading': s.title, 'owner': s.owner}
+                      for s in sections.ALL_SECTIONS],
+        'parts': [{'part': key, 'revision': r['revision'], 'author': r.get('author'), 'chars': r.get('chars'),
+                   'passed': r.get('passed'), 'problems': len(r.get('depth') or []) + len(r.get('findings') or []),
+                   'evidence_first': r.get('evidence_before_draft'), 'ts': when(r, 'saved_at')}
+                  for key, revisions in (case.get('memo_parts') or {}).items() for r in revisions],
+        'drafts': [{'version': d['version'], 'rating': d.get('rating'), 'markdown': _version_report(d),
+                    'composite': d.get('composite_score'), 'changed_parts': d.get('changed_parts'),
+                    'passed': d.get('passed'), 'report': bool((d.get('files') or {}).get('html')),
+                    'pdf': bool((d.get('files') or {}).get('pdf')), 'ts': when(d, 'saved_at')}
+                   for d in case['memo_drafts']],
+        'reviews': [{'id': r['id'], 'version': r.get('memo_version'), 'round': r.get('round'),
+                     'verdict': r.get('verdict'), 'grade': r.get('grade'),
+                     'items': [{k: i.get(k) for k in ('severity', 'pass', 'sections', 'owners', 'issue')}
+                               for i in r.get('items') or []],
+                     'owners': r.get('revision_requests') or {}, 'requests': r.get('evidence_requests') or {},
+                     'ts': when(r, 'finished_at') if r.get('finished_at') else when(r, 'started_at')}
+                    for r in case['reviews']],
         'deliveries': [{'version': d['memo_version'], 'gate': d.get('review_gate') or {},
                         'findings': (d.get('memo_check') or {}).get('findings', []),
-                        'ts': when(d, 'delivered_at')} for d in case['deliveries']],
+                        'final_passed': (d.get('final_check') or {}).get('passed'),
+                        'folder': Path(d.get('folder') or '').name, 'ts': when(d, 'delivered_at')}
+                       for d in case['deliveries']],
     }
 
 
@@ -199,23 +309,30 @@ def snapshot(run_dir: Path, rakazo: Rakazo | None = None) -> dict:
     except FileNotFoundError:
         scenario = {}
     entries = conversation(messages)
+    if case.get('user_messages'):  # The user reads what went through tell_user, not the Lead's text in its thread.
+        entries = sorted([e for e in entries if e['kind'] != 'reply'] + [
+            {'ts': _ms(message['at']), 'id': f'tell-{i}', 'text': message['text'], 'kind': 'reply', 'from': LEAD, 'to': 'User'}
+            for i, message in enumerate(case['user_messages'])], key=lambda entry: entry['ts'])
     view = {
         'run_id': case['run_id'], 'scenario': case['scenario'],
         'request': (case.get('request') or scenario.get('request') or '').strip(),
         'started': started, 'captured': bool(captured),
         'outcome': (_read_json(run_dir / 'outcome.json') or {}).get('outcome'),
         'status': status, 'live_error': live_error,
-        'conversation': entries, 'turns': turns(messages), 'tools': tool_calls(run_dir, entries),
+        'conversation': sorted(entries + notes(case), key=lambda entry: entry['ts']), 'turns': turns(messages),
+        'tools': tool_calls(run_dir, entries),
+        'exchanges': [{**exchange, 'ts': _ms(exchange['ts'])} for exchange in exchanges(case, read_tool_log(run_dir))],
         'case': case_view(case, started), 'usage': usage_points(records, bot_ids, started),
-        'observations': None, 'cost': None,
+        'observations': None, 'cost': None, 'timeline': None,
     }
     if captured:
         key = (run_dir / 'outcome.json').stat().st_mtime
         if _traces.get(case['run_id'], {}).get('key') != key:
             trace = build_trace(run_dir)
-            _traces[case['run_id']] = {'key': key, 'observations': trace['observations'], 'cost': trace['usage']}
-        view['observations'] = _traces[case['run_id']]['observations']
-        view['cost'] = _traces[case['run_id']]['cost']
+            _traces[case['run_id']] = {'key': key, 'observations': trace['observations'], 'cost': trace['usage'],
+                                       'timeline': timeline(trace['events'], trace['exchanges'])}
+        for name in ('observations', 'cost', 'timeline'):
+            view[name] = _traces[case['run_id']][name]
     return view
 
 
@@ -234,6 +351,18 @@ def _runner_state() -> dict | None:
 
 def page(request):
     return FileResponse(PAGE)
+
+
+def version_report(request):
+    """A saved version's HTML report or PDF, as the server rendered it, or as the user received it once delivered."""
+    run_id, version, kind = (request.path_params['run_id'], request.path_params['version'],
+                             request.path_params['kind'])
+    path = case_file.RUNS / run_id / 'versions' / f'v{version}' / f'report.{kind}'
+    if not RUN_ID_RE.match(run_id) or kind not in ('html', 'pdf') or not path.is_file():
+        return JSONResponse({'error': f'No {kind} report for version {version} of run {run_id}.'}, status_code=404)
+    deliveries = json.loads((case_file.RUNS / run_id / 'case.json').read_text()).get('deliveries') or []
+    delivered = [Path(d[kind]) for d in deliveries if d['memo_version'] == version and d.get(kind)]
+    return FileResponse(delivered[-1] if delivered and delivered[-1].is_file() else path)
 
 
 def state(request):
@@ -337,6 +466,7 @@ async def follow_up(request):
 
 app = Starlette(
     routes=[Route('/', page), Route('/api/state', state), Route('/api/runs/{run_id}', run),
+            Route('/api/runs/{run_id}/report/v{version:int}.{kind}', version_report),
             Route('/api/start', start, methods=['POST']), Route('/api/follow-up', follow_up, methods=['POST'])],
     # Only this machine's own addresses, so a web page can't reach the server through DNS rebinding.
     middleware=[Middleware(TrustedHostMiddleware, allowed_hosts=['127.0.0.1', 'localhost'])])

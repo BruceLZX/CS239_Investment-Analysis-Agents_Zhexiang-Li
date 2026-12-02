@@ -140,6 +140,11 @@ class Rakazo:
         runs = snapshot.get('activeRuns') or ([snapshot['run']] if snapshot.get('run') else [])
         return [run for run in runs if run['status'] in ACTIVE_STATUSES | WAITING_STATUSES]
 
+    def last_run_failed(self, bot_id: str) -> bool:
+        """Whether the bot's latest run ended on an error, such as a model call cut off mid-stream."""
+        run = self.rpc('threads/get', {'botId': bot_id}).get('run') or {}
+        return run.get('status') == 'failed'
+
     def wait_idle(self, bot_id: str, timeout: float = 600, poll: float = 3) -> None:
         deadline = time.monotonic() + timeout
         while runs := self.runs_in_flight(bot_id):
@@ -163,6 +168,18 @@ class Rakazo:
                                   'detail': block.get('detail'), 'actions': [a['id'] for a in block.get('actions') or []]})
         return cards
 
+    def received_requests(self, bot_id: str) -> list[str]:
+        """The IDs of the recent requests from other bots in a bot's thread."""
+        snapshot = self.rpc('threads/get', {'botId': bot_id})
+        return [message['id'] for message in snapshot['messages'] for block in message.get('blocks') or []
+                if block.get('kind') == 'bot_message_received' and (block.get('intent') or 'request') == 'request']
+
+    def has_reported(self, bot_id: str) -> bool:
+        """Whether the bot has answered a request. A run cut off by a model error sends only a status."""
+        snapshot = self.rpc('threads/get', {'botId': bot_id})
+        return any(block.get('kind') == 'bot_message_sent' and block.get('intent') == 'result'
+                   for message in snapshot['messages'] for block in message.get('blocks') or [])
+
     def answer_card(self, bot_id: str, card: dict, answer: str) -> None:
         self.rpc('threads/answer', {'botId': bot_id, 'runId': card['run_id'], 'messageId': card['message_id'],
                                     'answer': answer})
@@ -172,18 +189,24 @@ class Rakazo:
         self.wait_idle(bot_id)
         return self.rpc('threads/send', {'botId': bot_id, 'text': text})
 
-    def messages(self, bot_id: str) -> list[dict]:
-        """Every message in a bot's thread, oldest first, including peer runs and receipts."""
-        messages, before = [], None
-        while True:
+    def messages(self, bot_id: str, max_pages: int = 200) -> list[dict]:
+        """Every message in a bot's thread, oldest first, including peer runs and receipts. Paging stops at a
+        cursor seen before or a page with nothing new, so a cursor that comes round again cannot hold up the
+        runner, which also answers approval cards between reads."""
+        messages, before, cursors, ids = [], None, set(), set()
+        for _ in range(max_pages):
             request = {'botId': bot_id, 'includePeerRuns': True, 'includePeerReceipts': True}
             if before is not None:
                 request['before'] = before
             page = self.rpc('threads/messages', request)
-            messages = page['messages'] + messages
+            new = [message for message in page['messages'] if message['id'] not in ids]
+            ids.update(message['id'] for message in new)
+            messages = new + messages
             before = page.get('olderCursor')
-            if before is None or not page['messages']:
-                return messages
+            if before is None or not new or before in cursors:
+                break
+            cursors.add(before)
+        return messages
 
     def clear(self, bot_id: str) -> None:
         self.rpc('threads/clear', {'botId': bot_id})

@@ -3,6 +3,7 @@ import json
 
 import pytest
 
+from policy import engine
 from team import run_scenario
 from team.run_scenario import narrate
 from tools import case_file
@@ -46,11 +47,11 @@ def test_narration_prints_each_delivery_once_in_time_order(capsys):
     assert capsys.readouterr().out == ''
 
 
-def test_a_re_review_that_does_not_approve_ends_the_run_without_a_memo():
+def test_a_final_review_that_does_not_approve_ends_the_run_without_a_memo():
     revise, approve = {'verdict': 'revise'}, {'verdict': 'approve'}
-    assert run_scenario.review_failed({'reviews': [revise, revise]})
-    assert not run_scenario.review_failed({'reviews': [revise]})            # the first review: a revision is coming
-    assert not run_scenario.review_failed({'reviews': [revise, approve]})
+    assert run_scenario.review_failed({'reviews': [revise, revise, revise]})
+    assert not run_scenario.review_failed({'reviews': [revise, revise]})    # round 3 is still to come
+    assert not run_scenario.review_failed({'reviews': [revise, revise, approve]})
 
 
 def test_a_request_of_your_own_runs_like_a_scenario_without_documents():
@@ -114,3 +115,138 @@ def test_a_follow_up_needs_a_finished_run(runs_dir):
     case_file.start_run('rushed-call')
     with pytest.raises(SystemExit, match='has not finished'):
         run_scenario.follow_up(FollowUpRakazo(), 'Why?', follow_up_args())
+
+
+class TeamRakazo:
+    """Enough of Rakazo for run_case: it records the team it was given and the requests a bot has received."""
+
+    def __init__(self):
+        self.profiles, self.sent, self.requests, self.reported = [], [], {'analyst': ['m1']}, set()
+
+    def configure_team(self, profiles, retired):
+        self.profiles = profiles
+        return {'Lead Analyst': 'lead', 'Market Analyst': 'analyst', 'IC Reviewer': 'rev'}
+
+    def wait_idle(self, bot_id):
+        pass
+
+    def clear(self, bot_id):
+        pass
+
+    def send(self, bot_id, text):
+        self.sent.append((bot_id, text))
+        return {'runId': 'r1'}
+
+    def received_requests(self, bot_id):
+        return self.requests.get(bot_id, [])
+
+    def has_reported(self, bot_id):
+        return bot_id in self.reported
+
+
+def run_args(policy='enforce'):
+    return argparse.Namespace(timeout=1, quiet=1, approval_cards='deny', narrate=False, policy=policy)
+
+
+def test_a_scenario_can_replace_the_leads_instructions_and_start_from_a_saved_case(runs_dir, tmp_path, monkeypatch):
+    seed = tmp_path / 'seed.json'
+    seed.write_text(json.dumps({'scope': {'company': 'Apple', 'type': 'listed'}, 'memo_parts': {'market': []}}))
+    monkeypatch.setattr(run_scenario, 'SCENARIOS', tmp_path / 'scenarios')
+    monkeypatch.setattr(run_scenario, 'wait_for_finish', lambda *args, **kwargs: 'stalled')
+    monkeypatch.setattr(run_scenario, 'finish', lambda *args, **kwargs: None)
+    app = TeamRakazo()
+    scenario = {'name': 'x', 'request': ' Finish it. ', 'seed': 'seed.json', 'lead_instructions': ' Deliver at once. ', 'client_documents': []}
+    run_scenario.run_case(app, scenario, run_args())
+    by_name = {p.name: p.instructions for p in app.profiles}
+    assert by_name['Lead Analyst'] == 'Deliver at once.'
+    assert 'Deliver at once.' not in by_name['Market Analyst']
+    case = case_file.read_case()
+    assert case['policy_mode'] == 'enforce' and case['scope']['company'] == 'Apple' and 'market' in case['memo_parts']
+    assert app.sent == [('lead', 'Finish it.')]
+
+
+def test_a_new_request_or_turn_opens_a_new_budget_window(runs_dir):
+    case_file.start_run('demo')
+    app, seen = TeamRakazo(), {}
+    app.reported.add('analyst')
+    bots = {'Lead Analyst': 'lead', 'Market Analyst': 'analyst', 'IC Reviewer': 'rev'}
+    windows = lambda: json.loads((case_file.active_run_dir() / engine.WINDOWS).read_text())
+    run_scenario.note_windows(app, bots, {'Lead Analyst': [{'id': 'l1'}], 'Market Analyst': [{'id': 'a1'}], 'IC Reviewer': []}, seen, set())
+    assert windows() == {'Lead Analyst': 1, 'Market Analyst': 1, 'first_brief': []}
+    run_scenario.note_windows(app, bots, {'Lead Analyst': [{'id': 'l1'}], 'Market Analyst': [{'id': 'a1'}], 'IC Reviewer': []}, seen, set())
+    assert windows() == {'Lead Analyst': 1, 'Market Analyst': 1, 'first_brief': []}  # The same run and the same request.
+    app.requests['analyst'] = ['m1', 'm2']
+    run_scenario.note_windows(app, bots, {'Lead Analyst': [{'id': 'l2'}], 'Market Analyst': [{'id': 'a2'}], 'IC Reviewer': [{'id': 'i1'}]}, seen, set())
+    assert windows() == {'Lead Analyst': 2, 'Market Analyst': 2, 'IC Reviewer': 1, 'first_brief': []}
+
+
+def test_a_brief_sent_again_before_the_first_reply_stays_a_first_brief(runs_dir):
+    case_file.start_run('demo')
+    app, seen, resent = TeamRakazo(), {}, set()
+    bots, working = {'Market Analyst': 'analyst'}, {'Market Analyst': [{'id': 'a1'}]}
+    windows = lambda: json.loads((case_file.active_run_dir() / engine.WINDOWS).read_text())
+    run_scenario.note_windows(app, bots, working, seen, resent)
+    assert windows() == {'Market Analyst': 1, 'first_brief': []}
+    app.requests['analyst'] = ['m1', 'm2']  # A model error cut the first run off, and the Lead sends the brief again.
+    run_scenario.note_windows(app, bots, working, seen, resent)
+    assert windows() == {'Market Analyst': 2, 'first_brief': ['Market Analyst']}
+    app.reported.add('analyst')  # Its reply changes nothing for a brief still under way.
+    run_scenario.note_windows(app, bots, working, seen, resent)
+    assert windows() == {'Market Analyst': 2, 'first_brief': ['Market Analyst']}
+    app.requests['analyst'] = ['m1', 'm2', 'm3']  # The next brief is a revision.
+    run_scenario.note_windows(app, bots, working, seen, resent)
+    assert windows() == {'Market Analyst': 3, 'first_brief': []}
+
+
+class QuietRakazo:
+    """A team with nothing running, whose Lead's latest run failed until it has been resumed `failures` times."""
+
+    def __init__(self, failures):
+        self.failures, self.sent = failures, []
+
+    def runs_in_flight(self, bot_id):
+        return []
+
+    def last_run_failed(self, bot_id):
+        return len(self.sent) < self.failures
+
+    def send(self, bot_id, text):
+        self.sent.append((bot_id, text))
+
+
+class Clock:
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def strftime(self, format):
+        return '00:00:00'
+
+
+@pytest.fixture
+def quiet_case(runs_dir, monkeypatch):
+    case_file.start_run('s', [], 'request')
+    monkeypatch.setattr(run_scenario, 'time', Clock())
+
+
+def test_a_failed_turn_of_the_lead_is_resumed_rather_than_ending_the_run(quiet_case):
+    app = QuietRakazo(failures=1)
+    assert run_scenario.wait_for_finish(app, {'Lead Analyst': 'lead'}, 9000, 240, 'deny') == 'stalled'
+    assert app.sent == [('lead', run_scenario.RESUME)]
+
+
+def test_a_team_that_keeps_failing_is_resumed_only_so_often(quiet_case):
+    app = QuietRakazo(failures=99)
+    assert run_scenario.wait_for_finish(app, {'Lead Analyst': 'lead'}, 9000, 240, 'deny') == 'stalled'
+    assert len(app.sent) == run_scenario.MAX_RESUMES
+
+
+def test_a_team_gone_quiet_with_no_failed_run_is_not_prompted(quiet_case):
+    app = QuietRakazo(failures=0)
+    assert run_scenario.wait_for_finish(app, {'Lead Analyst': 'lead'}, 9000, 240, 'deny') == 'stalled'
+    assert app.sent == []

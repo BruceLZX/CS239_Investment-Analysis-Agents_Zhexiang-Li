@@ -96,8 +96,15 @@ set_env RAKAZO_COMPUTER_IMAGE_TAG "sha-$RAKAZO_REVISION"
 set_env PI_SESSION_RECORDING true
 # Lets Rakazo reach the MCP server at http://host.docker.internal:8766.
 set_env MCP_ALLOW_PRIVATE_ENDPOINT true
-# Bot-to-bot messages one request may chain (Rakazo's default is 6). The team's longest path is 8: briefs,
-# evidence, review request, verdict, follow-up briefs, follow-up evidence, re-review request, verdict.
-set_env BOT_MESSAGE_MAX_HOPS 8
+# Bot-to-bot messages one request may chain (Rakazo's default is 6). Rakazo counts hops only on messages a bot
+# sends, not on the replies it returns, so the Lead's sends land on odd hops. The team's longest path ends with the
+# Lead's seventh send at hop 13: briefs, the red-team request, the review request, revision briefs, the re-review
+# request, second revision briefs and the final review request. But the Lead also sends follow-ups as replies
+# come in (a section sent back before the first review, a cross-section correction, a resent brief, P2), each a
+# hop deeper: the first nine-bot Apple run reached hop 16 and the Tesla run hop 20. Thirty-one leaves room for
+# nine such sends; Rakazo still stops a runaway chain.
+set_env BOT_MESSAGE_MAX_HOPS 31
+# A model stream that breaks off is retried (Rakazo's default is once); a dropped connection ended a run.
+set_env MODEL_STREAM_MAX_RETRIES 3
 
 bash install-images.sh --local
